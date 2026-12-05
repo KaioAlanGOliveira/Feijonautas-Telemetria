@@ -1,0 +1,1743 @@
+/*
+  ============================================================================
+   FEIJONAUTAS - FIRMWARE DE BORDO  v2.0
+   ESP32-S3 N8R2  |  Arduino IDE 2.3.x  |  pacote "esp32" (Espressif) 2.0.x ou 3.x
+  ============================================================================
+
+   O QUE ESTE FIRMWARE FAZ
+   1) Ao ligar, testa cada componente de forma unitaria (13 testes) e mostra
+      o resultado no Monitor Serial (115200).
+   2) Tudo OK  -> 1 bip de aprovacao e "SISTEMA APROVADO".
+      Alguma falha -> apito ESTRIDENTE repetido, com pausa, sem parar
+      (continua coletando com os sensores que funcionam).
+   3) Coleta completa a cada 5 s e grava no microSD:
+        /dados.csv        leituras dos sensores
+        /eventos.csv      quedas, alarmes e falhas
+        /diagnostico.txt  resultado dos testes de cada inicializacao
+        /queda_NNNN.csv   MPU6050 em 100 Hz em volta de cada queda
+   4) Le o MPU6050 a 100 Hz e detecta quedas por maquina de estados.
+      Assim que a QUEDA LIVRE e detectada o buzzer comeca a tocar (sirene).
+
+   COMANDOS NO MONITOR SERIAL (digite a letra + Enter)
+     a  -> reconhece/desliga o alarme de queda
+     m  -> silencia/reativa o apito de falha de componente
+     s  -> mostra o status agora
+
+   ATENCAO: o algoritmo de queda precisa ser validado com testes praticos
+   antes de ser usado em qualquer aplicacao de seguranca de pessoas.
+  ============================================================================
+*/
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+#include <Preferences.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
+#include <stdarg.h>
+#include <math.h>
+
+#include <Adafruit_Sensor.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_BME280.h>
+#include <MS5611.h>
+
+// ============================================================================
+// 1. CONFIGURACAO DE HARDWARE
+// ============================================================================
+
+// I2C
+#define PINO_SDA        8
+#define PINO_SCL        9
+#define I2C_FREQ_HZ     100000      // 100 kHz: mais tolerante a fios longos
+
+// Enderecos I2C
+#define ADDR_BH1750     0x23        // ADDR no GND
+#define ADDR_MPU6050    0x68        // AD0 no GND
+#define ADDR_BME280     0x76        // SDO no GND
+#define ADDR_MS5611     0x77        // CSB no GND, PS no 3V3
+
+// GUVA-S12SD (saida analogica, ADC1)
+#define PINO_GUVA       4
+
+// MicroSD (SPI)
+#define SD_CS           10
+#define SD_MOSI         11
+#define SD_SCK          12
+#define SD_MISO         13
+
+// Buzzer: CONFIRME A LIGACAO FISICA. Padrao do projeto: GPIO 5.
+#define PINO_BUZZER     5
+#define BUZZER_PASSIVO  1           // 1 = passivo (precisa de frequencia) | 0 = ativo
+#define BUZZER_NIVEL_LIGADO HIGH    // modulo de 3 pinos com PNP: troque para LOW
+
+// ============================================================================
+// 2. CONFIGURACAO DE OPERACAO
+// ============================================================================
+
+#define INTERVALO_LEITURA_MS     5000   // leitura completa a cada 5 s
+#define INTERVALO_MPU_MS         10     // MPU6050 a 100 Hz para detectar quedas
+#define TEMPO_ESTABILIZACAO_S    30     // espera apos o bip antes de comecar (0 = sem espera)
+#define INTERVALO_RECUPERACAO_MS 10000  // tenta religar componentes com falha
+#define WDT_TIMEOUT_S            15     // watchdog: reinicia se o firmware travar
+
+// Formato do CSV
+//   0 = virgula + ponto decimal (Python, MATLAB, painel, Excel em ingles)
+//   1 = ponto e virgula + virgula decimal (Excel em portugues abre direto)
+#define FORMATO_EXCEL_BR 0
+
+// ============================================================================
+// 3. PARAMETROS DA DETECCAO DE QUEDA (ajuste depois de testes praticos)
+// ============================================================================
+// Sensibilidade: 1 = baixa, 2 = media, 3 = alta
+#define SENSIBILIDADE 2
+
+#if SENSIBILIDADE == 1
+  #define QL_LIMIAR_G       0.30f   // queda livre: |a| abaixo disso (g)
+  #define QL_TEMPO_MIN_MS   150     // ~11 cm de queda livre
+  #define IMPACTO_LIMIAR_G  3.0f    // impacto: |a| acima disso (g)
+#elif SENSIBILIDADE == 3
+  #define QL_LIMIAR_G       0.50f
+  #define QL_TEMPO_MIN_MS   70      // ~2,4 cm de queda livre
+  #define IMPACTO_LIMIAR_G  2.0f
+#else
+  #define QL_LIMIAR_G       0.40f
+  #define QL_TEMPO_MIN_MS   100     // ~4,9 cm de queda livre (h = g.t^2/2)
+  #define IMPACTO_LIMIAR_G  2.5f
+#endif
+
+#define QL_HISTERESE             1.25f  // sai da queda livre acima de QL_LIMIAR_G * 1,25
+#define JANELA_IMPACTO_MS        1500   // tempo maximo entre fim da queda livre e o impacto
+#define POS_IMPACTO_MS           500    // tempo para medir o pico do impacto
+#define IMOBILIDADE_MS           2000   // tempo parado para confirmar a queda
+#define IMOBILIDADE_TOL_G        0.15f  // | |a| - 1 g | maximo para considerar parado
+#define IMOBILIDADE_GIRO_MAX     0.35f  // rad/s (~20 graus/s) maximo para considerar parado
+#define IMOBILIDADE_TIMEOUT_MS   15000  // sem imobilidade ate aqui = queda nao confirmada
+#define EXIGIR_MUDANCA_ORIENTACAO 0     // 1 = so confirma se a orientacao mudar
+#define ORIENTACAO_MIN_GRAUS     30.0f
+#define ALARME_QUEDA_MAX_MS      0      // 0 = alarme so para com o comando 'a'
+#define REARME_MS                5000   // tempo antes de aceitar nova deteccao
+
+// Registro em alta taxa (100 Hz) em volta da queda
+#define AMOSTRAS_PRE_QUEDA       200    // 2 s antes do evento
+#define AMOSTRAS_EVENTO_MAX      1500   // ate 15 s depois do inicio
+
+// ============================================================================
+// 4. CONSTANTES
+// ============================================================================
+
+#define G_PADRAO 9.80665f
+
+const char* ARQ_DADOS   = "/dados.csv";
+const char* ARQ_EVENTOS = "/eventos.csv";
+const char* ARQ_DIAG    = "/diagnostico.txt";
+const char* ARQ_TESTE   = "/teste_sd.tmp";
+
+#if FORMATO_EXCEL_BR
+  const char SEP = ';';
+#else
+  const char SEP = ',';
+#endif
+
+// ============================================================================
+// 5. TIPOS E ESTADO GLOBAL
+// ============================================================================
+
+enum EstadoComp : uint8_t {
+  EST_NAO_TESTADO, EST_OK, EST_FALHA, EST_ERRO_LEITURA, EST_INDISPONIVEL, EST_VERIFICAR
+};
+
+enum IdComp {
+  C_MCU, C_I2C, C_BH1750, C_MPU, C_BME, C_MS5611, C_GUVA,
+  C_SPI, C_SD_DETECT, C_SD_CRIAR, C_SD_GRAVAR, C_SD_LER, C_BUZZER, N_COMP
+};
+
+struct Componente {
+  const char* nome;
+  int         endereco;     // -1 = nao se aplica
+  bool        essencial;
+  EstadoComp  estado;
+  char        detalhe[112];
+};
+
+Componente comp[N_COMP] = {
+  {"Microcontrolador ESP32-S3",   -1,           true,  EST_NAO_TESTADO, ""},
+  {"Barramento I2C",              -1,           true,  EST_NAO_TESTADO, ""},
+  {"BH1750 (luminosidade)",       ADDR_BH1750,  true,  EST_NAO_TESTADO, ""},
+  {"MPU6050 (acel/giro)",         ADDR_MPU6050, true,  EST_NAO_TESTADO, ""},
+  {"BME280 (T/UR/P)",             ADDR_BME280,  true,  EST_NAO_TESTADO, ""},
+  {"MS5611 / GY-63 (T/P)",        ADDR_MS5611,  true,  EST_NAO_TESTADO, ""},
+  {"GUVA-S12SD (UV)",             -1,           true,  EST_NAO_TESTADO, ""},
+  {"Barramento SPI",              -1,           true,  EST_NAO_TESTADO, ""},
+  {"MicroSD - deteccao",          -1,           true,  EST_NAO_TESTADO, ""},
+  {"MicroSD - criar arquivo",     -1,           true,  EST_NAO_TESTADO, ""},
+  {"MicroSD - gravacao",          -1,           true,  EST_NAO_TESTADO, ""},
+  {"MicroSD - leitura/validacao", -1,           true,  EST_NAO_TESTADO, ""},
+  {"Buzzer",                      -1,           false, EST_NAO_TESTADO, ""},
+};
+
+
+// Tipos do buzzer e da gravacao
+struct Passo { uint16_t freq; uint16_t ms; };   // freq 0 = silencio
+enum PadraoAlarme : uint8_t { P_NENHUM, P_ERRO, P_QUEDA };
+enum ResultadoGravacao : uint8_t { GRAV_OK, GRAV_ADIADA, GRAV_FALHA, GRAV_SEM_SD };
+
+// Montador de linha CSV (campo vazio para valor indisponivel)
+struct LinhaCSV {
+  char buf[420];
+  size_t len = 0;
+  bool primeiro = true;
+
+  void sep() {
+    if (!primeiro && len < sizeof(buf) - 1) buf[len++] = SEP;
+    primeiro = false;
+    buf[len] = 0;
+  }
+  void txt(const char* s) {
+    sep();
+    while (*s && len < sizeof(buf) - 1) {
+      char c = *s++;
+      if (c == SEP || c == '\n' || c == '\r') c = ' ';   // protege o formato
+      buf[len++] = c;
+    }
+    buf[len] = 0;
+  }
+  void num(float v, int dec) {
+    sep();
+    if (!isfinite(v)) return;                // campo vazio
+    char tmp[24];
+    snprintf(tmp, sizeof(tmp), "%.*f", dec, v);
+#if FORMATO_EXCEL_BR
+    for (char* p = tmp; *p; p++) if (*p == '.') *p = ',';
+#endif
+    for (char* p = tmp; *p && len < sizeof(buf) - 1; p++) buf[len++] = *p;
+    buf[len] = 0;
+  }
+  void inteiro(long v) {
+    sep();
+    char tmp[16];
+    snprintf(tmp, sizeof(tmp), "%ld", v);
+    for (char* p = tmp; *p && len < sizeof(buf) - 1; p++) buf[len++] = *p;
+    buf[len] = 0;
+  }
+  void inteiroOuVazio(long v, bool valido) {
+    if (valido) inteiro(v); else sep();
+  }
+};
+
+// Objetos dos sensores
+Adafruit_MPU6050 mpu;
+Adafruit_BME280  bme;
+MS5611           ms5611(ADDR_MS5611, &Wire);
+SPIClass         spiSD(FSPI);
+Preferences      prefs;
+
+// Estado em tempo de execucao dos sensores (BH1750, MPU, BME, MS5611, GUVA)
+EstadoComp estBH = EST_NAO_TESTADO, estMPU = EST_NAO_TESTADO, estBME = EST_NAO_TESTADO,
+           estMS = EST_NAO_TESTADO, estUV  = EST_NAO_TESTADO;
+EstadoComp antBH, antMPU, antBME, antMS, antUV;   // estado anterior (para registrar mudancas)
+uint8_t falhasBH = 0, falhasMPU = 0, falhasBME = 0, falhasMS = 0, falhasUV = 0;
+const uint8_t FALHAS_PARA_ERRO = 3;
+
+bool     sdOK = false;
+bool     sdAntOK = false;
+uint32_t sdFreqHz = 0;
+uint32_t sdErrosGravacao = 0;
+
+uint32_t numBoot = 0;
+uint32_t numQueda = 0;
+uint32_t ciclo = 0;
+const char* motivoReset = "";
+
+// Leitura completa (a cada 5 s)
+struct Leitura {
+  uint32_t t;
+  float lux;
+  float ax, ay, az, gx, gy, gz, tMPU;
+  float tBME, urBME, pBME;
+  float tMS, pMS;
+  int   uvAdc, uvMv;
+  bool  uvValido;
+};
+Leitura ultima;
+
+// Amostra rapida do MPU6050
+struct Amostra {
+  uint32_t t;
+  float ax, ay, az, gx, gy, gz, aTotG;
+};
+Amostra mpuAtual;
+bool     mpuAmostraValida = false;
+float    tempMPUatual = NAN;
+float    offGX = 0, offGY = 0, offGZ = 0;
+uint32_t ultimaAmostraMPU = 0;
+uint32_t ultimoTesteAckMPU = 0;
+
+// Buffers da queda
+Amostra  anelPre[AMOSTRAS_PRE_QUEDA];
+uint16_t anelIdx = 0, anelQtd = 0;
+Amostra  bufEvento[AMOSTRAS_EVENTO_MAX];
+uint16_t bufPreQtd = 0, bufQtd = 0;
+bool     gravandoEvento = false;
+
+// Gravacao do arquivo de alta taxa em partes (nao trava o loop)
+bool     dumpPendente = false;
+bool     dumpAberto = false;
+File     arqDump;
+uint16_t dumpIdx = 0;
+char     nomeArqQueda[24] = "";
+
+// Maquina de estados da queda
+enum EstadoQueda : uint8_t {
+  Q_DESATIVADA, Q_NORMAL, Q_QL_SUSPEITA, Q_QUEDA_LIVRE, Q_AGUARDA_IMPACTO,
+  Q_POS_IMPACTO, Q_AGUARDA_IMOBILIDADE, Q_ALARME, Q_REARME
+};
+EstadoQueda estQueda = Q_DESATIVADA;
+
+uint32_t tEstado = 0, tQLinicio = 0, tQLfim = 0, tImpacto = 0, tParadoDesde = 0, tAlarme = 0;
+float    picoImpactoG = 0, minQLG = 99;
+float    gRefX = 0, gRefY = 0, gRefZ = G_PADRAO;   // gravidade media antes da queda
+float    gPreX = 0, gPreY = 0, gPreZ = G_PADRAO;
+float    mudancaOrientacao = NAN;
+float    picoCicloG = 0;                            // maior |a| desde o ultimo ciclo
+
+// Sistema
+enum EstadoSistema : uint8_t { S_DIAGNOSTICO, S_ESTABILIZANDO, S_COLETANDO };
+EstadoSistema estSistema = S_DIAGNOSTICO;
+uint32_t tInicioEstab = 0, ultimoSegEstab = 0xFFFFFFFF;
+uint32_t ultimaLeituraCompleta = 0, ultimaRecuperacao = 0;
+bool     sistemaAprovado = false;
+bool     erroMudo = false;
+
+// Fila de gravacao no SD (usada durante a queda)
+struct ItemFila { const char* arquivo; char linha[420]; };
+const uint8_t TAM_FILA = 12;
+ItemFila fila[TAM_FILA];
+uint8_t  filaIni = 0, filaQtd = 0;
+uint32_t filaPerdidas = 0;
+
+// ============================================================================
+// 6. UTILITARIOS
+// ============================================================================
+
+const char* nomeEstado(EstadoComp e) {
+  switch (e) {
+    case EST_OK:           return "OK";
+    case EST_FALHA:        return "FALHA";
+    case EST_ERRO_LEITURA: return "ERRO DE LEITURA";
+    case EST_INDISPONIVEL: return "INDISPONIVEL";
+    case EST_VERIFICAR:    return "VERIFICAR";
+    default:               return "NAO TESTADO";
+  }
+}
+
+const char* codigoEstado(EstadoComp e) {   // versao curta para o CSV
+  switch (e) {
+    case EST_OK:           return "OK";
+    case EST_FALHA:        return "FALHA";
+    case EST_ERRO_LEITURA: return "ERRO";
+    case EST_INDISPONIVEL: return "INDISP";
+    default:               return "NT";
+  }
+}
+
+const char* nomeEstadoQueda(EstadoQueda e) {
+  switch (e) {
+    case Q_DESATIVADA:          return "DESATIVADA";
+    case Q_NORMAL:              return "NORMAL";
+    case Q_QL_SUSPEITA:         return "QUEDA_LIVRE_SUSPEITA";
+    case Q_QUEDA_LIVRE:         return "QUEDA_LIVRE";
+    case Q_AGUARDA_IMPACTO:     return "AGUARDA_IMPACTO";
+    case Q_POS_IMPACTO:         return "POS_IMPACTO";
+    case Q_AGUARDA_IMOBILIDADE: return "AGUARDA_IMOBILIDADE";
+    case Q_ALARME:              return "ALARME_QUEDA";
+    case Q_REARME:              return "REARME";
+  }
+  return "?";
+}
+
+bool estadoCritico() {   // durante esses estados, a deteccao tem prioridade sobre o SD
+  return estQueda == Q_QL_SUSPEITA || estQueda == Q_QUEDA_LIVRE ||
+         estQueda == Q_AGUARDA_IMPACTO || estQueda == Q_POS_IMPACTO ||
+         estQueda == Q_AGUARDA_IMOBILIDADE;
+}
+
+
+void definir(IdComp id, EstadoComp e, const char* fmt, ...) {
+  comp[id].estado = e;
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(comp[id].detalhe, sizeof(comp[id].detalhe), fmt, args);
+  va_end(args);
+}
+
+void imprimirResultado(IdComp id) {
+  Serial.printf("[%02d/%02d] %-28s", (int)id + 1, (int)N_COMP, comp[id].nome);
+  if (comp[id].endereco >= 0) Serial.printf(" 0x%02X ", comp[id].endereco);
+  else                        Serial.print("      ");
+  Serial.printf("-> %-15s | %s\n", nomeEstado(comp[id].estado), comp[id].detalhe);
+}
+
+// Tempo relativo em hh:mm:ss.mmm
+void formatarTempo(char* out, size_t n, uint32_t ms) {
+  uint32_t s = ms / 1000;
+  snprintf(out, n, "%02lu:%02lu:%02lu.%03lu",
+           (unsigned long)(s / 3600), (unsigned long)((s / 60) % 60),
+           (unsigned long)(s % 60), (unsigned long)(ms % 1000));
+}
+
+// Numero para o Monitor Serial ("---" se invalido)
+const char* fm(char* buf, size_t n, float v, int dec) {
+  if (!isfinite(v)) snprintf(buf, n, "---");
+  else              snprintf(buf, n, "%.*f", dec, v);
+  return buf;
+}
+
+const char* textoReset(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "LIGADO (power-on)";
+    case ESP_RST_EXT:       return "RESET EXTERNO";
+    case ESP_RST_SW:        return "RESET POR SOFTWARE";
+    case ESP_RST_PANIC:     return "PANICO/EXCECAO";
+    case ESP_RST_INT_WDT:   return "WATCHDOG (interrupcao)";
+    case ESP_RST_TASK_WDT:  return "WATCHDOG (tarefa travada)";
+    case ESP_RST_WDT:       return "WATCHDOG";
+    case ESP_RST_DEEPSLEEP: return "DEEP SLEEP";
+    case ESP_RST_BROWNOUT:  return "QUEDA DE TENSAO (brownout)";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "DESCONHECIDO";
+  }
+}
+
+void alimentarWatchdog() { esp_task_wdt_reset(); }
+
+void configurarWatchdog() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t cfg;
+  cfg.timeout_ms     = WDT_TIMEOUT_S * 1000;
+  cfg.idle_core_mask = 0;
+  cfg.trigger_panic  = true;
+  if (esp_task_wdt_reconfigure(&cfg) != ESP_OK) esp_task_wdt_init(&cfg);
+#else
+  esp_task_wdt_init(WDT_TIMEOUT_S, true);
+#endif
+  esp_task_wdt_add(NULL);
+}
+
+// ============================================================================
+// 7. BUZZER (padroes nao bloqueantes)
+// ============================================================================
+
+void buzzerLigar(uint16_t freq) {
+#if BUZZER_PASSIVO
+  tone(PINO_BUZZER, freq);
+#else
+  (void)freq;
+  digitalWrite(PINO_BUZZER, BUZZER_NIVEL_LIGADO);
+#endif
+}
+
+void buzzerDesligar() {
+#if BUZZER_PASSIVO
+  noTone(PINO_BUZZER);
+  pinMode(PINO_BUZZER, OUTPUT);            // devolve o pino ao modo GPIO
+#endif
+  digitalWrite(PINO_BUZZER, BUZZER_NIVEL_LIGADO == HIGH ? LOW : HIGH);
+}
+
+void bipBloqueante(uint16_t freq, uint16_t ms) {   // so usado na inicializacao
+  buzzerLigar(freq);
+  delay(ms);
+  buzzerDesligar();
+}
+
+
+// Queda: sirene continua, sem pausa
+const Passo PADRAO_QUEDA[] = { {3200, 250}, {2400, 250} };
+
+// Falha de componente: apito estridente rapido por ~2 s, depois pausa de 2 s
+const Passo PADRAO_ERRO[] = {
+  {4000, 90}, {0, 50}, {4000, 90}, {0, 50}, {4000, 90}, {0, 50}, {4000, 90}, {0, 50},
+  {4000, 90}, {0, 50}, {4000, 90}, {0, 50}, {4000, 90}, {0, 50}, {4000, 90}, {0, 50},
+  {4000, 90}, {0, 50}, {4000, 90}, {0, 50}, {4000, 90}, {0, 50}, {4000, 90}, {0, 50},
+  {4000, 90}, {0, 50}, {4000, 90}, {0, 2000}
+};
+
+PadraoAlarme padraoAtual = P_NENHUM;
+uint8_t  passoIdx = 0;
+uint32_t passoInicio = 0;
+
+const char* nomePadrao(PadraoAlarme p) {
+  if (p == P_QUEDA) return "ALERTA DE QUEDA (sirene)";
+  if (p == P_ERRO)  return "ALERTA DE FALHA (apito estridente)";
+  return erroMudo ? "SILENCIOSO (falhas mutadas)" : "SILENCIOSO";
+}
+
+void aplicarPasso(const Passo& p) {
+  if (p.freq > 0) buzzerLigar(p.freq); else buzzerDesligar();
+}
+
+void atualizarAlarme() {
+  // Prioridade: queda > falha de componente > nada
+  bool alarmeQueda = (estQueda == Q_QUEDA_LIVRE || estQueda == Q_AGUARDA_IMPACTO ||
+                      estQueda == Q_POS_IMPACTO || estQueda == Q_AGUARDA_IMOBILIDADE ||
+                      estQueda == Q_ALARME);
+
+  bool anomalia = false;
+  if (estSistema != S_DIAGNOSTICO) {
+    anomalia = (estBH != EST_OK) || (estMPU != EST_OK) || (estBME != EST_OK) ||
+               (estMS != EST_OK) || (estUV != EST_OK) || !sdOK;
+  }
+
+  PadraoAlarme desejado = P_NENHUM;
+  if (alarmeQueda)                desejado = P_QUEDA;
+  else if (anomalia && !erroMudo) desejado = P_ERRO;
+
+  const Passo* passos = nullptr;
+  uint8_t n = 0;
+  if (desejado == P_QUEDA) { passos = PADRAO_QUEDA; n = sizeof(PADRAO_QUEDA) / sizeof(Passo); }
+  if (desejado == P_ERRO)  { passos = PADRAO_ERRO;  n = sizeof(PADRAO_ERRO)  / sizeof(Passo); }
+
+  if (desejado != padraoAtual) {
+    padraoAtual = desejado;
+    passoIdx = 0;
+    passoInicio = millis();
+    if (passos) aplicarPasso(passos[0]); else buzzerDesligar();
+    return;
+  }
+  if (!passos) return;
+
+  if (millis() - passoInicio >= passos[passoIdx].ms) {
+    passoIdx = (passoIdx + 1) % n;
+    passoInicio = millis();
+    aplicarPasso(passos[passoIdx]);
+  }
+}
+
+// ============================================================================
+// 8. I2C - funcoes basicas
+// ============================================================================
+
+bool i2cResponde(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+bool lerRegistro(uint8_t addr, uint8_t reg, uint8_t& valor) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(addr, (uint8_t)1) != 1) return false;
+  valor = Wire.read();
+  return true;
+}
+
+// Libera o barramento se algum dispositivo ficou segurando o SDA em LOW
+void desbloquearI2C() {
+  pinMode(PINO_SDA, INPUT_PULLUP);
+  pinMode(PINO_SCL, OUTPUT_OPEN_DRAIN);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(PINO_SCL, LOW);  delayMicroseconds(6);
+    digitalWrite(PINO_SCL, HIGH); delayMicroseconds(6);
+  }
+  // condicao de STOP
+  pinMode(PINO_SDA, OUTPUT_OPEN_DRAIN);
+  digitalWrite(PINO_SDA, LOW);  delayMicroseconds(6);
+  digitalWrite(PINO_SCL, HIGH); delayMicroseconds(6);
+  digitalWrite(PINO_SDA, HIGH); delayMicroseconds(6);
+  pinMode(PINO_SDA, INPUT_PULLUP);
+  pinMode(PINO_SCL, INPUT_PULLUP);
+}
+
+bool iniciarWire() {
+  bool ok = Wire.begin(PINO_SDA, PINO_SCL, I2C_FREQ_HZ);
+  Wire.setTimeOut(50);   // evita travar o loop se um sensor nao responder
+  return ok;
+}
+
+// ============================================================================
+// 9. BH1750 (acesso direto pelo I2C, sem biblioteca)
+// ============================================================================
+
+bool bh1750Iniciar() {
+  Wire.beginTransmission(ADDR_BH1750);
+  Wire.write(0x01);                                  // Power On
+  if (Wire.endTransmission() != 0) return false;
+  Wire.beginTransmission(ADDR_BH1750);
+  Wire.write(0x10);                                  // continuo, alta resolucao (1 lx)
+  return Wire.endTransmission() == 0;
+}
+
+bool bh1750Ler(float& lux, uint16_t& bruto) {
+  if (Wire.requestFrom((uint8_t)ADDR_BH1750, (uint8_t)2) != 2) return false;
+  bruto = ((uint16_t)Wire.read() << 8) | Wire.read();
+  lux = bruto / 1.2f;                                // datasheet: lx = contagem / 1,2
+  return true;
+}
+
+// ============================================================================
+// 10. TESTES UNITARIOS DA INICIALIZACAO
+// ============================================================================
+
+void testarMCU() {
+  uint32_t flashMB = ESP.getFlashChipSize() / (1024UL * 1024UL);
+  uint32_t psramKB = psramFound() ? ESP.getPsramSize() / 1024UL : 0;
+  char psram[40];
+  if (psramKB) snprintf(psram, sizeof(psram), "PSRAM %lu KB", (unsigned long)psramKB);
+  else         snprintf(psram, sizeof(psram), "PSRAM desativada no menu");
+
+  definir(C_MCU, EST_OK, "%s rev%d, %d nucleos, %lu MHz, flash %lu MB, %s, heap %lu KB",
+          ESP.getChipModel(), (int)ESP.getChipRevision(), (int)ESP.getChipCores(),
+          (unsigned long)ESP.getCpuFreqMHz(), (unsigned long)flashMB, psram,
+          (unsigned long)(ESP.getFreeHeap() / 1024));
+  imprimirResultado(C_MCU);
+  Serial.printf("        Boot #%lu | motivo do ultimo reset: %s\n",
+                (unsigned long)numBoot, motivoReset);
+}
+
+void testarI2C() {
+  // 1) linhas em repouso devem estar em HIGH (pull-up dos modulos)
+  pinMode(PINO_SDA, INPUT_PULLUP);
+  pinMode(PINO_SCL, INPUT_PULLUP);
+  delay(2);
+  bool sda = digitalRead(PINO_SDA), scl = digitalRead(PINO_SCL);
+
+  if (!sda && scl) {           // dispositivo travado segurando o SDA
+    desbloquearI2C();
+    delay(2);
+    sda = digitalRead(PINO_SDA);
+  }
+  if (!scl) {
+    definir(C_I2C, EST_FALHA, "SCL (GPIO %d) preso em LOW: curto ou ligacao errada", PINO_SCL);
+    imprimirResultado(C_I2C);
+    iniciarWire();
+    return;
+  }
+  if (!sda) {
+    definir(C_I2C, EST_FALHA, "SDA (GPIO %d) preso em LOW mesmo apos desbloqueio", PINO_SDA);
+    imprimirResultado(C_I2C);
+    iniciarWire();
+    return;
+  }
+
+  // 2) inicia o barramento
+  if (!iniciarWire()) {
+    definir(C_I2C, EST_FALHA, "Wire.begin() falhou (SDA %d, SCL %d)", PINO_SDA, PINO_SCL);
+    imprimirResultado(C_I2C);
+    return;
+  }
+
+  // 3) varredura
+  char lista[80] = "";
+  int n = 0;
+  for (uint8_t a = 1; a < 127; a++) {
+    if (i2cResponde(a)) {
+      char t[8];
+      snprintf(t, sizeof(t), "0x%02X ", a);
+      strncat(lista, t, sizeof(lista) - strlen(lista) - 1);
+      n++;
+    }
+  }
+  if (n == 0) definir(C_I2C, EST_FALHA, "linhas OK, mas nenhum dispositivo respondeu");
+  else        definir(C_I2C, EST_OK, "%d dispositivo(s): %s(esperado 0x23 0x68 0x76 0x77)", n, lista);
+  imprimirResultado(C_I2C);
+}
+
+void testarBH1750() {
+  if (!i2cResponde(ADDR_BH1750)) {
+    definir(C_BH1750, EST_INDISPONIVEL, "sem resposta no 0x23 (ADDR no GND? fios SDA/SCL/3V3?)");
+  } else if (!bh1750Iniciar()) {
+    definir(C_BH1750, EST_FALHA, "respondeu ao endereco, mas recusou o comando de inicio");
+  } else {
+    delay(180);                                         // tempo da 1a conversao
+    float lux; uint16_t bruto;
+    if (!bh1750Ler(lux, bruto)) {
+      definir(C_BH1750, EST_ERRO_LEITURA, "nao retornou os 2 bytes da medida");
+    } else if (bruto == 0xFFFF) {
+      definir(C_BH1750, EST_OK, "%.1f lx (SATURADO: luz acima do limite do sensor)", lux);
+    } else {
+      definir(C_BH1750, EST_OK, "%.1f lx", lux);
+    }
+  }
+  estBH = comp[C_BH1750].estado;
+  imprimirResultado(C_BH1750);
+}
+
+void testarMPU6050() {
+  uint8_t who = 0;
+  if (!i2cResponde(ADDR_MPU6050)) {
+    definir(C_MPU, EST_INDISPONIVEL, "sem resposta no 0x68 (AD0 no GND?)");
+  } else if (!lerRegistro(ADDR_MPU6050, 0x75, who)) {
+    definir(C_MPU, EST_FALHA, "nao foi possivel ler WHO_AM_I");
+  } else if (!mpu.begin(ADDR_MPU6050, &Wire)) {
+    definir(C_MPU, EST_FALHA, "WHO_AM_I=0x%02X; biblioteca recusou (esperado 0x68, pode ser clone)", who);
+  } else {
+    mpu.setAccelerometerRange(MPU6050_RANGE_16_G);   // nao satura em impactos
+    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+    mpu.setFilterBandwidth(MPU6050_BAND_44_HZ);
+    delay(60);
+
+    // 20 amostras com o conjunto parado
+    double sa = 0, sg = 0, st = 0;
+    int validas = 0;
+    for (int i = 0; i < 20; i++) {
+      sensors_event_t a, g, t;
+      mpu.getEvent(&a, &g, &t);
+      float ma = sqrtf(a.acceleration.x * a.acceleration.x + a.acceleration.y * a.acceleration.y +
+                       a.acceleration.z * a.acceleration.z);
+      float mg = sqrtf(g.gyro.x * g.gyro.x + g.gyro.y * g.gyro.y + g.gyro.z * g.gyro.z);
+      bool zeros = (a.acceleration.x == 0 && a.acceleration.y == 0 && a.acceleration.z == 0);
+      if (isfinite(ma) && isfinite(mg) && !zeros) { sa += ma; sg += mg; st += t.temperature; validas++; }
+      delay(10);
+    }
+    if (validas < 15) {
+      definir(C_MPU, EST_ERRO_LEITURA, "WHO_AM_I=0x%02X, mas so %d/20 leituras validas", who, validas);
+    } else {
+      float ma = sa / validas, mg = sg / validas, mt = st / validas;
+      tempMPUatual = mt;
+      if (ma < 7.8f || ma > 11.8f) {
+        definir(C_MPU, EST_ERRO_LEITURA, "|a|=%.2f m/s2 (esperado ~9,81 parado). Conjunto estava parado?", ma);
+      } else if (mt < -40 || mt > 85) {
+        definir(C_MPU, EST_ERRO_LEITURA, "temperatura interna invalida: %.1f C", mt);
+      } else {
+        definir(C_MPU, EST_OK, "|a|=%.2f m/s2, giro=%.3f rad/s, T=%.1f C, WHO_AM_I=0x%02X", ma, mg, mt, who);
+      }
+    }
+  }
+  estMPU = comp[C_MPU].estado;
+  imprimirResultado(C_MPU);
+}
+
+bool bmeLeituraValida(float t, float h, float p) {
+  return isfinite(t) && isfinite(h) && isfinite(p) &&
+         t > -40 && t < 85 && h >= 0 && h <= 100 && p > 300 && p < 1100;
+}
+
+void testarBME280() {
+  uint8_t id = 0;
+  if (!i2cResponde(ADDR_BME280)) {
+    definir(C_BME, EST_INDISPONIVEL, "sem resposta no 0x76 (SDO no GND?)");
+  } else if (!lerRegistro(ADDR_BME280, 0xD0, id)) {
+    definir(C_BME, EST_FALHA, "nao foi possivel ler o chip ID");
+  } else if (id == 0x58) {
+    definir(C_BME, EST_FALHA, "chip ID 0x58 = BMP280 (nao tem umidade); precisa ser BME280 (0x60)");
+  } else if (id != 0x60) {
+    definir(C_BME, EST_FALHA, "chip ID 0x%02X inesperado (BME280 = 0x60)", id);
+  } else if (!bme.begin(ADDR_BME280, &Wire)) {
+    definir(C_BME, EST_FALHA, "chip ID 0x60 OK, mas begin() falhou");
+  } else {
+    delay(100);
+    float t = bme.readTemperature(), h = bme.readHumidity(), p = bme.readPressure() / 100.0F;
+    if (!bmeLeituraValida(t, h, p))
+      definir(C_BME, EST_ERRO_LEITURA, "valores fora da faixa: %.2f C, %.1f %%, %.2f hPa", t, h, p);
+    else
+      definir(C_BME, EST_OK, "%.2f C, %.1f %%, %.2f hPa (chip ID 0x60)", t, h, p);
+  }
+  estBME = comp[C_BME].estado;
+  imprimirResultado(C_BME);
+}
+
+bool msLeituraValida(float t, float p) {
+  return isfinite(t) && isfinite(p) && t > -40 && t < 85 && p > 10 && p < 1200;
+}
+
+void testarMS5611() {
+  if (!i2cResponde(ADDR_MS5611)) {
+    definir(C_MS5611, EST_INDISPONIVEL, "sem resposta no 0x77 (PS no 3V3 e CSB no GND?)");
+  } else if (!ms5611.begin()) {
+    definir(C_MS5611, EST_FALHA, "respondeu, mas begin() falhou (PROM/reset)");
+  } else {
+    ms5611.setOversampling(OSR_STANDARD);
+    int r = ms5611.read();
+    if (r != MS5611_READ_OK) {
+      definir(C_MS5611, EST_ERRO_LEITURA, "read() retornou erro %d", r);
+    } else {
+      float t = ms5611.getTemperature(), p = ms5611.getPressure();
+      if (!msLeituraValida(t, p)) {
+        definir(C_MS5611, EST_ERRO_LEITURA, "valores fora da faixa: %.2f C, %.2f mbar", t, p);
+      } else if (estBME == EST_OK) {
+        float pb = bme.readPressure() / 100.0F;
+        definir(C_MS5611, EST_OK, "%.2f C, %.2f mbar (dif. p/ BME280: %+.2f hPa)", t, p, p - pb);
+      } else {
+        definir(C_MS5611, EST_OK, "%.2f C, %.2f mbar", t, p);
+      }
+    }
+  }
+  estMS = comp[C_MS5611].estado;
+  imprimirResultado(C_MS5611);
+}
+
+void lerGUVA(int& adc, int& mv) {
+  long sAdc = 0, sMv = 0;
+  for (int i = 0; i < 16; i++) {
+    sAdc += analogRead(PINO_GUVA);
+    sMv  += analogReadMilliVolts(PINO_GUVA);
+  }
+  adc = sAdc / 16;
+  mv  = sMv / 16;
+}
+
+void testarGUVA() {
+  // Pino solto: com o pull-up interno ligado ele sobe para HIGH.
+  // Com o sensor ligado, a saida do amplificador segura o pino em nivel baixo.
+  pinMode(PINO_GUVA, INPUT_PULLUP);
+  delay(5);
+  int comPullup = digitalRead(PINO_GUVA);
+  pinMode(PINO_GUVA, INPUT);
+  delay(5);
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(PINO_GUVA, ADC_11db);
+  int adc, mv;
+  lerGUVA(adc, mv);
+
+  if (comPullup == HIGH && mv < 300) {
+    definir(C_GUVA, EST_INDISPONIVEL, "pino GPIO %d parece solto (sem sinal do sensor)", PINO_GUVA);
+  } else if (mv > 1500) {
+    definir(C_GUVA, EST_ERRO_LEITURA, "%d mV: acima do maximo do GUVA (~1,2 V). Verifique a fiacao", mv);
+  } else {
+    definir(C_GUVA, EST_OK, "ADC %d, %d mV%s", adc, mv, mv < 20 ? " (pouca ou nenhuma luz UV)" : "");
+  }
+  estUV = comp[C_GUVA].estado;
+  imprimirResultado(C_GUVA);
+}
+
+void testarSPI() {
+  pinMode(SD_CS, OUTPUT);
+  digitalWrite(SD_CS, HIGH);
+  spiSD.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  definir(C_SPI, EST_OK, "SCK %d, MISO %d, MOSI %d, CS %d (validado pelo teste do cartao)",
+          SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  imprimirResultado(C_SPI);
+}
+
+bool montarSD() {
+  const uint32_t freqs[] = { 4000000, 1000000, 400000 };
+  for (uint8_t i = 0; i < 3; i++) {
+    SD.end();
+    delay(10);
+    if (SD.begin(SD_CS, spiSD, freqs[i]) && SD.cardType() != CARD_NONE) {
+      sdFreqHz = freqs[i];
+      return true;
+    }
+    alimentarWatchdog();
+  }
+  sdFreqHz = 0;
+  return false;
+}
+
+const char* tipoCartao(uint8_t t) {
+  switch (t) {
+    case CARD_MMC:  return "MMC";
+    case CARD_SD:   return "SDSC";
+    case CARD_SDHC: return "SDHC/SDXC";
+    default:        return "desconhecido";
+  }
+}
+
+void testarSDDeteccao() {
+  if (!montarSD()) {
+    definir(C_SD_DETECT, EST_FALHA, "cartao nao respondeu (modulo no 5V? FAT32? fios 10-13?)");
+  } else {
+    uint64_t total = SD.totalBytes() / (1024ULL * 1024ULL);
+    uint64_t usado = SD.usedBytes() / (1024ULL * 1024ULL);
+    definir(C_SD_DETECT, EST_OK, "%s, %lu MB, livre %lu MB, SPI %lu kHz",
+            tipoCartao(SD.cardType()), (unsigned long)(SD.cardSize() / (1024ULL * 1024ULL)),
+            (unsigned long)(total - usado), (unsigned long)(sdFreqHz / 1000));
+  }
+  imprimirResultado(C_SD_DETECT);
+}
+
+void testarSDCriar() {
+  if (comp[C_SD_DETECT].estado != EST_OK) {
+    definir(C_SD_CRIAR, EST_INDISPONIVEL, "cartao nao detectado");
+  } else {
+    if (SD.exists(ARQ_TESTE)) SD.remove(ARQ_TESTE);
+    File f = SD.open(ARQ_TESTE, FILE_WRITE);
+    if (!f) {
+      definir(C_SD_CRIAR, EST_FALHA, "nao foi possivel criar %s (cartao protegido/cheio?)", ARQ_TESTE);
+    } else {
+      f.close();
+      if (SD.exists(ARQ_TESTE)) definir(C_SD_CRIAR, EST_OK, "%s criado", ARQ_TESTE);
+      else                      definir(C_SD_CRIAR, EST_FALHA, "arquivo criado mas nao encontrado depois");
+    }
+  }
+  imprimirResultado(C_SD_CRIAR);
+}
+
+char textoTeste[64];
+
+void testarSDGravar() {
+  if (comp[C_SD_CRIAR].estado != EST_OK) {
+    definir(C_SD_GRAVAR, EST_INDISPONIVEL, "teste de criacao nao passou");
+  } else {
+    snprintf(textoTeste, sizeof(textoTeste), "FEIJONAUTAS boot=%lu t=%lu chave=%08lX",
+             (unsigned long)numBoot, (unsigned long)millis(), (unsigned long)esp_random());
+    File f = SD.open(ARQ_TESTE, FILE_WRITE);
+    if (!f) {
+      definir(C_SD_GRAVAR, EST_FALHA, "nao abriu o arquivo de teste para escrita");
+    } else {
+      size_t esperado = strlen(textoTeste);
+      size_t escrito = f.print(textoTeste);
+      f.flush();
+      f.close();
+      if (escrito != esperado)
+        definir(C_SD_GRAVAR, EST_FALHA, "gravou %u de %u bytes", (unsigned)escrito, (unsigned)esperado);
+      else
+        definir(C_SD_GRAVAR, EST_OK, "%u bytes gravados", (unsigned)escrito);
+    }
+  }
+  imprimirResultado(C_SD_GRAVAR);
+}
+
+void testarSDLer() {
+  if (comp[C_SD_GRAVAR].estado != EST_OK) {
+    definir(C_SD_LER, EST_INDISPONIVEL, "teste de gravacao nao passou");
+  } else {
+    File f = SD.open(ARQ_TESTE, FILE_READ);
+    if (!f) {
+      definir(C_SD_LER, EST_FALHA, "nao abriu o arquivo de teste para leitura");
+    } else {
+      String lido;
+      while (f.available()) lido += (char)f.read();
+      f.close();
+      if (lido == String(textoTeste)) definir(C_SD_LER, EST_OK, "conteudo lido = conteudo gravado");
+      else definir(C_SD_LER, EST_ERRO_LEITURA, "conteudo diferente (lidos %u bytes)", (unsigned)lido.length());
+    }
+    SD.remove(ARQ_TESTE);
+  }
+  sdOK = (comp[C_SD_LER].estado == EST_OK);
+  imprimirResultado(C_SD_LER);
+}
+
+void testarBuzzer() {
+  pinMode(PINO_BUZZER, OUTPUT);
+  buzzerDesligar();
+  bipBloqueante(1000, 80); delay(80);
+  bipBloqueante(1000, 80);
+  definir(C_BUZZER, EST_VERIFICAR,
+          "GPIO %d acionado (2 bipes graves curtos). Confirme que ouviu: o firmware nao mede o som", PINO_BUZZER);
+  imprimirResultado(C_BUZZER);
+}
+
+// ============================================================================
+// 11. MICROSD - ARQUIVOS, FILA E RECUPERACAO
+// ============================================================================
+
+bool escreverLinha(const char* caminho, const char* linha) {
+  File f = SD.open(caminho, FILE_APPEND);
+  if (!f) return false;
+  size_t esperado = strlen(linha);
+  size_t escrito = f.print(linha);
+  escrito += f.print("\r\n");              // CRLF: Excel/Bloco de Notas
+  f.flush();
+  f.close();
+  return escrito == esperado + 2;
+}
+
+void marcarFalhaSD(const char* caminho) {
+  sdErrosGravacao++;
+  if (sdOK) {
+    sdOK = false;
+    Serial.printf("!!! ERRO DE GRAVACAO no microSD (%s). Tentando recuperar a cada %d s.\n",
+                  caminho, INTERVALO_RECUPERACAO_MS / 1000);
+  }
+}
+
+bool garantirCabecalho(const char* caminho, const char* cabecalho) {
+  bool precisa = true;
+  if (SD.exists(caminho)) {
+    File f = SD.open(caminho, FILE_READ);
+    if (f) { precisa = (f.size() == 0); f.close(); }
+  }
+  if (!precisa) return true;
+  return escreverLinha(caminho, cabecalho);
+}
+
+void montarCabecalhoDados(LinhaCSV& L) {
+  const char* c[] = { "Tempo_ms", "Ciclo", "Luminosidade_lux",
+    "MPU_AX", "MPU_AY", "MPU_AZ", "MPU_GX", "MPU_GY", "MPU_GZ", "MPU_Temperatura_C",
+    "BME_Temperatura_C", "BME_Umidade_pct", "BME_Pressao_hPa",
+    "MS5611_Temperatura_C", "MS5611_Pressao_mbar", "GUVA_ADC", "GUVA_mV",
+    "Status_Sensores", "Estado_Queda", "Evento", "Boot" };
+  for (auto s : c) L.txt(s);
+}
+
+void montarCabecalhoEventos(LinhaCSV& L) {
+  const char* c[] = { "Tempo_ms", "Tipo_Evento", "Acel_Total_g",
+    "AX_ms2", "AY_ms2", "AZ_ms2", "GX_rads", "GY_rads", "GZ_rads",
+    "Intensidade_Impacto_g", "Estado_Algoritmo", "Alerta_Sonoro",
+    "Duracao_Queda_Livre_ms", "Mudanca_Orientacao_graus", "Boot", "Arquivo_Alta_Taxa", "Observacao" };
+  for (auto s : c) L.txt(s);
+}
+
+bool garantirCabecalhos() {
+  LinhaCSV d; montarCabecalhoDados(d);
+  LinhaCSV e; montarCabecalhoEventos(e);
+  return garantirCabecalho(ARQ_DADOS, d.buf) && garantirCabecalho(ARQ_EVENTOS, e.buf);
+}
+
+void enfileirar(const char* caminho, const char* linha) {
+  if (filaQtd == TAM_FILA) {               // fila cheia: descarta a mais antiga
+    filaIni = (filaIni + 1) % TAM_FILA;
+    filaQtd--;
+    filaPerdidas++;
+  }
+  uint8_t pos = (filaIni + filaQtd) % TAM_FILA;
+  fila[pos].arquivo = caminho;
+  strncpy(fila[pos].linha, linha, sizeof(fila[pos].linha) - 1);
+  fila[pos].linha[sizeof(fila[pos].linha) - 1] = 0;
+  filaQtd++;
+}
+
+void processarFilaSD(uint8_t maximo) {
+  while (filaQtd > 0 && maximo-- > 0 && sdOK && !estadoCritico()) {
+    ItemFila& it = fila[filaIni];
+    if (!escreverLinha(it.arquivo, it.linha)) { marcarFalhaSD(it.arquivo); return; }
+    filaIni = (filaIni + 1) % TAM_FILA;
+    filaQtd--;
+  }
+}
+
+
+const char* textoGravacao(ResultadoGravacao r) {
+  switch (r) {
+    case GRAV_OK:     return "GRAVADO";
+    case GRAV_ADIADA: return "NA FILA (queda em andamento, grava em seguida)";
+    case GRAV_FALHA:  return "FALHA NA GRAVACAO";
+    default:          return "SEM CARTAO - nao gravado";
+  }
+}
+
+ResultadoGravacao salvarLinhaSD(const char* caminho, const char* linha) {
+  if (!sdOK) { enfileirar(caminho, linha); return GRAV_SEM_SD; }
+  if (estadoCritico() || filaQtd > 0) {
+    enfileirar(caminho, linha);
+    processarFilaSD(TAM_FILA);
+    return (filaQtd == 0) ? GRAV_OK : (sdOK ? GRAV_ADIADA : GRAV_FALHA);
+  }
+  if (escreverLinha(caminho, linha)) return GRAV_OK;
+  marcarFalhaSD(caminho);
+  enfileirar(caminho, linha);              // tenta de novo quando o cartao voltar
+  return GRAV_FALHA;
+}
+
+void registrarDiagnostico(uint8_t falhas) {
+  if (!sdOK) return;
+  File f = SD.open(ARQ_DIAG, FILE_APPEND);
+  if (!f) { marcarFalhaSD(ARQ_DIAG); return; }
+  f.printf("\r\n===== BOOT #%lu | reset: %s | t=%lu ms =====\r\n",
+           (unsigned long)numBoot, motivoReset, (unsigned long)millis());
+  for (int i = 0; i < N_COMP; i++) {
+    f.printf("[%02d] %-28s ", i + 1, comp[i].nome);
+    if (comp[i].endereco >= 0) f.printf("0x%02X ", comp[i].endereco); else f.print("     ");
+    f.printf("%-15s | %s\r\n", nomeEstado(comp[i].estado), comp[i].detalhe);
+  }
+  if (falhas == 0) f.print("RESULTADO: SISTEMA APROVADO\r\n");
+  else             f.printf("RESULTADO: SISTEMA COM %u FALHA(S)\r\n", falhas);
+  f.flush();
+  f.close();
+}
+
+// ============================================================================
+// 12. EVENTOS
+// ============================================================================
+
+void salvarEventoCSV(const char* tipo, const Amostra* a, float intensidade,
+                     float durQL, float orient, const char* arquivo, const char* obs) {
+  LinhaCSV L;
+  L.inteiro((long)millis());
+  L.txt(tipo);
+  if (a) {
+    L.num(a->aTotG, 3);
+    L.num(a->ax, 3); L.num(a->ay, 3); L.num(a->az, 3);
+    L.num(a->gx, 4); L.num(a->gy, 4); L.num(a->gz, 4);
+  } else {
+    for (int i = 0; i < 7; i++) L.num(NAN, 0);
+  }
+  L.num(intensidade, 2);
+  L.txt(nomeEstadoQueda(estQueda));
+  L.txt(padraoAtual == P_QUEDA ? "SIRENE_QUEDA" : (padraoAtual == P_ERRO ? "APITO_FALHA" : "DESLIGADO"));
+  L.num(durQL, 0);
+  L.num(orient, 1);
+  L.inteiro((long)numBoot);
+  L.txt(arquivo ? arquivo : "");
+  L.txt(obs ? obs : "");
+  salvarLinhaSD(ARQ_EVENTOS, L.buf);
+}
+
+void registrarMudancaComponente(const char* nome, EstadoComp antes, EstadoComp agora) {
+  if (antes == agora) return;
+  char obs[80];
+  snprintf(obs, sizeof(obs), "%s: %s -> %s", nome, nomeEstado(antes), nomeEstado(agora));
+  Serial.printf("\n*** COMPONENTE %s ***\n", obs);
+  salvarEventoCSV(agora == EST_OK ? "COMPONENTE_RECUPERADO" : "FALHA_COMPONENTE",
+                  nullptr, NAN, NAN, NAN, nullptr, obs);
+}
+
+// ============================================================================
+// 13. LEITURA DOS SENSORES
+// ============================================================================
+
+void contarFalha(EstadoComp& est, uint8_t& falhas, EstadoComp seFalhar) {
+  if (falhas < 255) falhas++;
+  if (falhas >= FALHAS_PARA_ERRO) est = seFalhar;
+}
+
+void lerSensores(Leitura& L) {
+  L.t = millis();
+  L.lux = NAN;
+  L.ax = L.ay = L.az = L.gx = L.gy = L.gz = L.tMPU = NAN;
+  L.tBME = L.urBME = L.pBME = NAN;
+  L.tMS = L.pMS = NAN;
+  L.uvAdc = L.uvMv = 0;
+  L.uvValido = false;
+
+  // BH1750
+  if (estBH == EST_OK || estBH == EST_ERRO_LEITURA) {
+    float lux; uint16_t bruto;
+    if (bh1750Ler(lux, bruto)) { L.lux = lux; falhasBH = 0; estBH = EST_OK; }
+    else contarFalha(estBH, falhasBH, EST_ERRO_LEITURA);
+  }
+
+  // MPU6050: usa a amostra mais recente da leitura rapida (100 Hz);
+  // se ela estiver velha (ex.: logo apos a calibracao), le na hora
+  if (estMPU == EST_OK && (!mpuAmostraValida || millis() - mpuAtual.t >= 200)) {
+    Amostra s;
+    if (lerMPURapido(s)) { mpuAtual = s; mpuAmostraValida = true; }
+  }
+  if (estMPU == EST_OK && mpuAmostraValida && millis() - mpuAtual.t < 200) {
+    L.ax = mpuAtual.ax; L.ay = mpuAtual.ay; L.az = mpuAtual.az;
+    L.gx = mpuAtual.gx; L.gy = mpuAtual.gy; L.gz = mpuAtual.gz;
+    L.tMPU = tempMPUatual;
+  }
+
+  // BME280
+  if (estBME == EST_OK || estBME == EST_ERRO_LEITURA) {
+    float t = bme.readTemperature(), h = bme.readHumidity(), p = bme.readPressure() / 100.0F;
+    if (bmeLeituraValida(t, h, p)) { L.tBME = t; L.urBME = h; L.pBME = p; falhasBME = 0; estBME = EST_OK; }
+    else contarFalha(estBME, falhasBME, EST_ERRO_LEITURA);
+  }
+
+  // MS5611
+  if (estMS == EST_OK || estMS == EST_ERRO_LEITURA) {
+    if (ms5611.read() == MS5611_READ_OK) {
+      float t = ms5611.getTemperature(), p = ms5611.getPressure();
+      if (msLeituraValida(t, p)) { L.tMS = t; L.pMS = p; falhasMS = 0; estMS = EST_OK; }
+      else contarFalha(estMS, falhasMS, EST_ERRO_LEITURA);
+    } else {
+      contarFalha(estMS, falhasMS, EST_ERRO_LEITURA);
+    }
+  }
+
+  // GUVA-S12SD
+  if (estUV == EST_OK || estUV == EST_ERRO_LEITURA) {
+    int adc, mv;
+    lerGUVA(adc, mv);
+    if (mv <= 1500) { L.uvAdc = adc; L.uvMv = mv; L.uvValido = true; falhasUV = 0; estUV = EST_OK; }
+    else contarFalha(estUV, falhasUV, EST_ERRO_LEITURA);
+  }
+}
+
+void montarStatus(char* out, size_t n) {
+  snprintf(out, n, "BH=%s|MPU=%s|BME=%s|MS=%s|UV=%s|SD=%s",
+           codigoEstado(estBH), codigoEstado(estMPU), codigoEstado(estBME),
+           codigoEstado(estMS), codigoEstado(estUV), sdOK ? "OK" : "FALHA");
+}
+
+ResultadoGravacao salvarDadosCSV(const Leitura& L, const char* evento) {
+  char status[80];
+  montarStatus(status, sizeof(status));
+  LinhaCSV C;
+  C.inteiro((long)L.t);
+  C.inteiro((long)ciclo);
+  C.num(L.lux, 1);
+  C.num(L.ax, 3); C.num(L.ay, 3); C.num(L.az, 3);
+  C.num(L.gx, 4); C.num(L.gy, 4); C.num(L.gz, 4);
+  C.num(L.tMPU, 2);
+  C.num(L.tBME, 2); C.num(L.urBME, 2); C.num(L.pBME, 2);
+  C.num(L.tMS, 2);  C.num(L.pMS, 2);
+  C.inteiroOuVazio(L.uvAdc, L.uvValido);
+  C.inteiroOuVazio(L.uvMv, L.uvValido);
+  C.txt(status);
+  C.txt(nomeEstadoQueda(estQueda));
+  C.txt(evento ? evento : "");
+  C.inteiro((long)numBoot);
+  return salvarLinhaSD(ARQ_DADOS, C.buf);
+}
+
+// ============================================================================
+// 14. RECUPERACAO DE COMPONENTES
+// ============================================================================
+
+void tentarRecuperar() {
+  if (millis() - ultimaRecuperacao < INTERVALO_RECUPERACAO_MS) return;
+  if (estadoCritico()) return;
+  ultimaRecuperacao = millis();
+
+  // Todos os sensores I2C fora: tenta liberar e reiniciar o barramento
+  if (estBH != EST_OK && estMPU != EST_OK && estBME != EST_OK && estMS != EST_OK) {
+    Wire.end();
+    desbloquearI2C();
+    iniciarWire();
+  }
+
+  if ((estBH == EST_FALHA || estBH == EST_INDISPONIVEL || estBH == EST_ERRO_LEITURA) &&
+      i2cResponde(ADDR_BH1750) && bh1750Iniciar()) { estBH = EST_OK; falhasBH = 0; }
+
+  if (estMPU != EST_OK && i2cResponde(ADDR_MPU6050) && mpu.begin(ADDR_MPU6050, &Wire)) {
+    mpu.setAccelerometerRange(MPU6050_RANGE_16_G);
+    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+    mpu.setFilterBandwidth(MPU6050_BAND_44_HZ);
+    estMPU = EST_OK; falhasMPU = 0;
+  }
+
+  if (estBME != EST_OK && i2cResponde(ADDR_BME280) && bme.begin(ADDR_BME280, &Wire)) {
+    estBME = EST_OK; falhasBME = 0;
+  }
+
+  if (estMS != EST_OK && i2cResponde(ADDR_MS5611) && ms5611.begin()) {
+    ms5611.setOversampling(OSR_STANDARD);
+    estMS = EST_OK; falhasMS = 0;
+  }
+
+  if (estUV == EST_ERRO_LEITURA) {
+    int adc, mv; lerGUVA(adc, mv);
+    if (mv <= 1500) { estUV = EST_OK; falhasUV = 0; }
+  }
+
+  if (!sdOK) {
+    if (dumpAberto) { arqDump.close(); dumpAberto = false; }
+    if (montarSD() && garantirCabecalhos()) {
+      sdOK = true;
+      Serial.printf("*** microSD RECUPERADO (SPI %lu kHz) ***\n", (unsigned long)(sdFreqHz / 1000));
+    }
+  }
+}
+
+void verificarMudancas() {
+  registrarMudancaComponente("BH1750",     antBH,  estBH);  antBH  = estBH;
+  registrarMudancaComponente("MPU6050",    antMPU, estMPU); antMPU = estMPU;
+  registrarMudancaComponente("BME280",     antBME, estBME); antBME = estBME;
+  registrarMudancaComponente("MS5611",     antMS,  estMS);  antMS  = estMS;
+  registrarMudancaComponente("GUVA-S12SD", antUV,  estUV);  antUV  = estUV;
+
+  if (sdOK != sdAntOK) {
+    if (sdOK) {
+      char obs[64];
+      snprintf(obs, sizeof(obs), "microSD voltou; %lu linha(s) perdidas na fila", (unsigned long)filaPerdidas);
+      salvarEventoCSV("SD_RECUPERADO", nullptr, NAN, NAN, NAN, nullptr, obs);
+    } else {
+      salvarEventoCSV("FALHA_SD", nullptr, NAN, NAN, NAN, nullptr, "erro de gravacao no microSD");
+    }
+    sdAntOK = sdOK;
+  }
+}
+
+// ============================================================================
+// 15. MPU6050 RAPIDO + DETECCAO DE QUEDA
+// ============================================================================
+
+bool lerMPURapido(Amostra& s) {
+  sensors_event_t a, g, t;
+  mpu.getEvent(&a, &g, &t);
+  s.t  = millis();
+  s.ax = a.acceleration.x; s.ay = a.acceleration.y; s.az = a.acceleration.z;
+  s.gx = g.gyro.x - offGX; s.gy = g.gyro.y - offGY; s.gz = g.gyro.z - offGZ;
+  s.aTotG = sqrtf(s.ax * s.ax + s.ay * s.ay + s.az * s.az) / G_PADRAO;
+  tempMPUatual = t.temperature;
+
+  bool zeros = (s.ax == 0 && s.ay == 0 && s.az == 0 && g.gyro.x == 0 && g.gyro.y == 0 && g.gyro.z == 0);
+  return isfinite(s.aTotG) && !zeros && s.aTotG < 17.0f;
+}
+
+void calibrarGiroscopio() {
+  if (estMPU != EST_OK) return;
+  Serial.println("Calibrando giroscopio (mantenha o conjunto PARADO)...");
+
+  for (int tentativa = 1; tentativa <= 3; tentativa++) {
+    double sx = 0, sy = 0, sz = 0, sa = 0, sa2 = 0;
+    const int N = 150;
+    for (int i = 0; i < N; i++) {
+      sensors_event_t a, g, t;
+      mpu.getEvent(&a, &g, &t);
+      sx += g.gyro.x; sy += g.gyro.y; sz += g.gyro.z;
+      float ma = sqrtf(a.acceleration.x * a.acceleration.x + a.acceleration.y * a.acceleration.y +
+                       a.acceleration.z * a.acceleration.z) / G_PADRAO;
+      sa += ma; sa2 += ma * ma;
+      gRefX = a.acceleration.x; gRefY = a.acceleration.y; gRefZ = a.acceleration.z;
+      atualizarAlarme();
+      delay(10);
+    }
+    alimentarWatchdog();
+    float media = sa / N;
+    float desvio = sqrtf(fmaxf(0, sa2 / N - media * media));
+    offGX = sx / N; offGY = sy / N; offGZ = sz / N;
+    if (desvio < 0.03f) {
+      Serial.printf("Offset do giroscopio (rad/s): X %.4f  Y %.4f  Z %.4f\n", offGX, offGY, offGZ);
+      return;
+    }
+    Serial.printf("Movimento durante a calibracao (desvio %.3f g). Tentativa %d/3...\n", desvio, tentativa);
+  }
+  Serial.println("AVISO: giroscopio calibrado com o conjunto em movimento.");
+}
+
+void guardarNoAnel(const Amostra& s) {
+  anelPre[anelIdx] = s;
+  anelIdx = (anelIdx + 1) % AMOSTRAS_PRE_QUEDA;
+  if (anelQtd < AMOSTRAS_PRE_QUEDA) anelQtd++;
+}
+
+void iniciarGravacaoEvento() {
+  // copia o historico (2 s antes) para o buffer do evento
+  bufQtd = 0;
+  uint16_t inicio = (anelIdx + AMOSTRAS_PRE_QUEDA - anelQtd) % AMOSTRAS_PRE_QUEDA;
+  for (uint16_t i = 0; i < anelQtd; i++) bufEvento[bufQtd++] = anelPre[(inicio + i) % AMOSTRAS_PRE_QUEDA];
+  bufPreQtd = bufQtd;
+  gravandoEvento = true;
+}
+
+void finalizarGravacaoEvento(bool salvar) {
+  gravandoEvento = false;
+  if (salvar && bufQtd > 0) {
+    numQueda++;
+    prefs.putUInt("queda", numQueda);
+    snprintf(nomeArqQueda, sizeof(nomeArqQueda), "/queda_%04lu.csv", (unsigned long)numQueda);
+    dumpPendente = true;
+    dumpIdx = 0;
+  }
+}
+
+void processarDump() {
+  if (!dumpPendente || estadoCritico() || !sdOK) return;
+  if (!dumpAberto) {
+    arqDump = SD.open(nomeArqQueda, FILE_WRITE);
+    if (!arqDump) { marcarFalhaSD(nomeArqQueda); return; }
+    dumpAberto = true;
+    LinhaCSV h;
+    const char* c[] = { "Tempo_ms", "Fase", "AX_ms2", "AY_ms2", "AZ_ms2", "GX_rads", "GY_rads", "GZ_rads", "Acel_Total_g" };
+    for (auto s : c) h.txt(s);
+    arqDump.print(h.buf); arqDump.print("\r\n");
+  }
+  for (uint8_t k = 0; k < 40 && dumpIdx < bufQtd; k++, dumpIdx++) {
+    const Amostra& s = bufEvento[dumpIdx];
+    LinhaCSV L;
+    L.inteiro((long)s.t);
+    L.txt(dumpIdx < bufPreQtd ? "PRE" : "EVENTO");
+    L.num(s.ax, 3); L.num(s.ay, 3); L.num(s.az, 3);
+    L.num(s.gx, 4); L.num(s.gy, 4); L.num(s.gz, 4);
+    L.num(s.aTotG, 3);
+    size_t esp = strlen(L.buf) + 2;
+    if (arqDump.print(L.buf) + arqDump.print("\r\n") != esp) {
+      arqDump.close(); dumpAberto = false; marcarFalhaSD(nomeArqQueda); return;
+    }
+  }
+  if (dumpIdx >= bufQtd) {
+    arqDump.flush();
+    arqDump.close();
+    dumpAberto = false;
+    dumpPendente = false;
+    Serial.printf("Registro em 100 Hz salvo em %s (%u amostras)\n", nomeArqQueda, (unsigned)bufQtd);
+  }
+}
+
+float anguloEntre(float x1, float y1, float z1, float x2, float y2, float z2) {
+  float n1 = sqrtf(x1 * x1 + y1 * y1 + z1 * z1), n2 = sqrtf(x2 * x2 + y2 * y2 + z2 * z2);
+  if (n1 < 1e-3f || n2 < 1e-3f) return NAN;
+  float c = (x1 * x2 + y1 * y2 + z1 * z2) / (n1 * n2);
+  c = fmaxf(-1.0f, fminf(1.0f, c));
+  return acosf(c) * 180.0f / PI;
+}
+
+void mudarEstadoQueda(EstadoQueda novo) {
+  estQueda = novo;
+  tEstado = millis();
+}
+
+void acionarAlarme(const char* motivo) {
+  Serial.println("\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+  Serial.printf("!!! ALERTA: %s !!!\n", motivo);
+  Serial.println("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+  atualizarAlarme();   // o padrao de sirene comeca na hora
+}
+
+void encerrarEvento(const char* tipo, const Amostra& s, const char* obs) {
+  finalizarGravacaoEvento(true);
+  salvarEventoCSV(tipo, &s, picoImpactoG, (float)(tQLfim - tQLinicio), mudancaOrientacao, nomeArqQueda, obs);
+  mudarEstadoQueda(Q_REARME);
+  atualizarAlarme();
+  Serial.printf("\n>>> %s (%s). Alarme desligado.\n", tipo, obs);
+}
+
+void detectarQueda(const Amostra& s) {
+  uint32_t agora = s.t;
+  if (s.aTotG > picoCicloG) picoCicloG = s.aTotG;
+  if (gravandoEvento && bufQtd < AMOSTRAS_EVENTO_MAX) bufEvento[bufQtd++] = s;
+
+  switch (estQueda) {
+
+    case Q_DESATIVADA:
+      break;
+
+    case Q_NORMAL:
+      // gravidade media (orientacao) antes de qualquer queda
+      gRefX += 0.02f * (s.ax - gRefX);
+      gRefY += 0.02f * (s.ay - gRefY);
+      gRefZ += 0.02f * (s.az - gRefZ);
+      if (s.aTotG < QL_LIMIAR_G) {
+        tQLinicio = agora;
+        tQLfim = agora;
+        minQLG = s.aTotG;
+        picoImpactoG = 0;
+        mudancaOrientacao = NAN;
+        gPreX = gRefX; gPreY = gRefY; gPreZ = gRefZ;
+        iniciarGravacaoEvento();
+        bufEvento[bufQtd++] = s;                         // amostra que disparou
+        mudarEstadoQueda(Q_QL_SUSPEITA);
+      }
+      break;
+
+    case Q_QL_SUSPEITA:
+      if (s.aTotG < minQLG) minQLG = s.aTotG;
+      if (s.aTotG > QL_LIMIAR_G * QL_HISTERESE) {       // foi so um tranco: descarta sem alarme
+        gravandoEvento = false;
+        mudarEstadoQueda(Q_NORMAL);
+      } else if (agora - tQLinicio >= QL_TEMPO_MIN_MS) {
+        mudarEstadoQueda(Q_QUEDA_LIVRE);
+        acionarAlarme("QUEDA LIVRE DETECTADA - CAINDO");
+        char obs[64];
+        snprintf(obs, sizeof(obs), "|a| minimo %.2f g por mais de %d ms", minQLG, QL_TEMPO_MIN_MS);
+        salvarEventoCSV("QUEDA_LIVRE", &s, NAN, (float)(agora - tQLinicio), NAN, nullptr, obs);
+      }
+      break;
+
+    case Q_QUEDA_LIVRE:
+      if (s.aTotG < minQLG) minQLG = s.aTotG;
+      if (s.aTotG >= IMPACTO_LIMIAR_G) {                // bateu direto
+        tQLfim = agora; tImpacto = agora; picoImpactoG = s.aTotG;
+        mudarEstadoQueda(Q_POS_IMPACTO);
+        Serial.printf("!!! IMPACTO: %.2f g !!!\n", s.aTotG);
+        salvarEventoCSV("IMPACTO", &s, s.aTotG, (float)(tQLfim - tQLinicio), NAN, nullptr, "");
+      } else if (s.aTotG > QL_LIMIAR_G * QL_HISTERESE) {
+        tQLfim = agora;
+        mudarEstadoQueda(Q_AGUARDA_IMPACTO);
+      }
+      break;
+
+    case Q_AGUARDA_IMPACTO:
+      if (s.aTotG >= IMPACTO_LIMIAR_G) {
+        tImpacto = agora; picoImpactoG = s.aTotG;
+        mudarEstadoQueda(Q_POS_IMPACTO);
+        Serial.printf("!!! IMPACTO: %.2f g !!!\n", s.aTotG);
+        salvarEventoCSV("IMPACTO", &s, s.aTotG, (float)(tQLfim - tQLinicio), NAN, nullptr, "");
+      } else if (s.aTotG < QL_LIMIAR_G) {                // voltou a cair (girando/quicando)
+        mudarEstadoQueda(Q_QUEDA_LIVRE);
+      } else if (agora - tQLfim > JANELA_IMPACTO_MS) {
+        encerrarEvento("QUEDA_DESCARTADA", s, "queda livre sem impacto (segurado ou amortecido)");
+      }
+      break;
+
+    case Q_POS_IMPACTO:
+      if (s.aTotG > picoImpactoG) picoImpactoG = s.aTotG;
+      if (agora - tImpacto >= POS_IMPACTO_MS) {
+        tParadoDesde = 0;
+        mudarEstadoQueda(Q_AGUARDA_IMOBILIDADE);
+      }
+      break;
+
+    case Q_AGUARDA_IMOBILIDADE: {
+      float giro = sqrtf(s.gx * s.gx + s.gy * s.gy + s.gz * s.gz);
+      bool parado = fabsf(s.aTotG - 1.0f) < IMOBILIDADE_TOL_G && giro < IMOBILIDADE_GIRO_MAX;
+      if (!parado) {
+        tParadoDesde = 0;
+      } else if (tParadoDesde == 0) {
+        tParadoDesde = agora;
+      } else if (agora - tParadoDesde >= IMOBILIDADE_MS) {
+        mudancaOrientacao = anguloEntre(gPreX, gPreY, gPreZ, s.ax, s.ay, s.az);
+        if (EXIGIR_MUDANCA_ORIENTACAO && !(mudancaOrientacao >= ORIENTACAO_MIN_GRAUS)) {
+          encerrarEvento("QUEDA_NAO_CONFIRMADA", s, "sem mudanca de orientacao suficiente");
+          break;
+        }
+        // ===== QUEDA CONFIRMADA =====
+        mudarEstadoQueda(Q_ALARME);
+        tAlarme = agora;
+        acionarAlarme("QUEDA DETECTADA");
+        Serial.printf("    Queda livre %lu ms | impacto %.2f g | orientacao mudou %.0f graus\n",
+                      (unsigned long)(tQLfim - tQLinicio), picoImpactoG, mudancaOrientacao);
+        Serial.println("    Digite 'a' + Enter no Monitor Serial para desligar o alarme.");
+        finalizarGravacaoEvento(true);
+        salvarEventoCSV("QUEDA_DETECTADA", &s, picoImpactoG, (float)(tQLfim - tQLinicio),
+                        mudancaOrientacao, nomeArqQueda, "queda livre + impacto + imobilidade");
+        // leitura completa de todos os sensores no momento da queda
+        Leitura L;
+        lerSensores(L);
+        salvarDadosCSV(L, "QUEDA_DETECTADA");
+        break;
+      }
+      if (agora - tImpacto > IMOBILIDADE_TIMEOUT_MS) {
+        encerrarEvento("QUEDA_NAO_CONFIRMADA", s, "continuou em movimento apos o impacto");
+      }
+      break;
+    }
+
+    case Q_ALARME:
+      if (ALARME_QUEDA_MAX_MS > 0 && agora - tAlarme > (uint32_t)ALARME_QUEDA_MAX_MS) {
+        mudarEstadoQueda(Q_REARME);
+        salvarEventoCSV("ALARME_ENCERRADO_TEMPO", &s, picoImpactoG, NAN, NAN, nomeArqQueda, "");
+      }
+      break;
+
+    case Q_REARME:
+      // sem cartao, o registro de 100 Hz nao tem onde ser salvo: libera o buffer
+      if (dumpPendente && !sdOK) {
+        dumpPendente = false;
+        Serial.println("AVISO: registro de 100 Hz da queda perdido (microSD indisponivel).");
+      }
+      // espera o tempo de rearme e o fim da gravacao do arquivo de 100 Hz
+      if (agora - tEstado >= REARME_MS && !dumpPendente) {
+        anelQtd = 0;
+        mudarEstadoQueda(Q_NORMAL);
+      }
+      break;
+  }
+
+  if (estQueda == Q_NORMAL) guardarNoAnel(s);
+}
+
+void atualizarMPU() {
+  if (estMPU != EST_OK) return;
+  if (millis() - ultimaAmostraMPU < INTERVALO_MPU_MS) return;
+  ultimaAmostraMPU = millis();
+
+  // confirma a cada 1 s que o MPU ainda responde no barramento
+  if (millis() - ultimoTesteAckMPU > 1000) {
+    ultimoTesteAckMPU = millis();
+    if (!i2cResponde(ADDR_MPU6050)) {
+      contarFalha(estMPU, falhasMPU, EST_FALHA);
+      return;
+    }
+  }
+
+  Amostra s;
+  if (!lerMPURapido(s)) {
+    contarFalha(estMPU, falhasMPU, EST_ERRO_LEITURA);
+    mpuAmostraValida = false;
+    return;
+  }
+  falhasMPU = 0;
+  mpuAtual = s;
+  mpuAmostraValida = true;
+  if (estSistema == S_COLETANDO) detectarQueda(s);
+}
+
+// ============================================================================
+// 16. MONITOR SERIAL
+// ============================================================================
+
+void exibirMonitorSerial(const Leitura& L, ResultadoGravacao gr) {
+  char t[16], b1[16], b2[16], b3[16], b4[16];
+  formatarTempo(t, sizeof(t), L.t);
+
+  Serial.printf("\n================ CICLO %lu | t = %s ================\n", (unsigned long)ciclo, t);
+  Serial.printf("BH1750     | Luz ........... %s lx  [%s]\n", fm(b1, 16, L.lux, 1), nomeEstado(estBH));
+
+  float aT = isfinite(L.ax) ? sqrtf(L.ax * L.ax + L.ay * L.ay + L.az * L.az) / G_PADRAO : NAN;
+  Serial.printf("MPU6050    | Acel (m/s2) ... X %s  Y %s  Z %s",
+                fm(b1, 16, L.ax, 2), fm(b2, 16, L.ay, 2), fm(b3, 16, L.az, 2));
+  Serial.printf("  |a| %s g  [%s]\n", fm(b4, 16, aT, 2), nomeEstado(estMPU));
+  Serial.printf("           | Giro (rad/s) .. X %s  Y %s  Z %s\n",
+                fm(b1, 16, L.gx, 3), fm(b2, 16, L.gy, 3), fm(b3, 16, L.gz, 3));
+  Serial.printf("           | Temp interna .. %s C\n", fm(b1, 16, L.tMPU, 1));
+  Serial.printf("BME280     | %s C   %s %%   %s hPa  [%s]\n",
+                fm(b1, 16, L.tBME, 2), fm(b2, 16, L.urBME, 1), fm(b3, 16, L.pBME, 2), nomeEstado(estBME));
+  Serial.printf("MS5611     | %s C   %s mbar  [%s]\n",
+                fm(b1, 16, L.tMS, 2), fm(b2, 16, L.pMS, 2), nomeEstado(estMS));
+  if (L.uvValido) Serial.printf("GUVA-S12SD | ADC %d   %d mV  [%s]\n", L.uvAdc, L.uvMv, nomeEstado(estUV));
+  else            Serial.printf("GUVA-S12SD | ---  [%s]\n", nomeEstado(estUV));
+  Serial.printf("MicroSD    | %s | %s | fila %u | erros %lu\n",
+                sdOK ? "OK" : "FALHA", textoGravacao(gr), filaQtd, (unsigned long)sdErrosGravacao);
+  Serial.printf("Buzzer     | %s\n", nomePadrao(padraoAtual));
+  Serial.printf("Queda      | %s | maior |a| no ciclo: %.2f g\n", nomeEstadoQueda(estQueda), picoCicloG);
+}
+
+void exibirStatus() {
+  char st[80];
+  montarStatus(st, sizeof(st));
+  Serial.printf("\n[STATUS] %s | queda: %s | buzzer: %s | boot #%lu | heap livre %lu KB\n",
+                st, nomeEstadoQueda(estQueda), nomePadrao(padraoAtual),
+                (unsigned long)numBoot, (unsigned long)(ESP.getFreeHeap() / 1024));
+}
+
+void lerComandos() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'a' || c == 'A') {
+      if (estQueda == Q_ALARME) {
+        mudarEstadoQueda(Q_REARME);
+        atualizarAlarme();
+        Serial.println("\n>>> Alarme de queda RECONHECIDO e desligado.");
+        salvarEventoCSV("ALARME_RECONHECIDO", &mpuAtual, picoImpactoG, NAN, NAN, nomeArqQueda,
+                        "comando 'a' no Monitor Serial");
+      } else {
+        Serial.println("Nenhum alarme de queda ativo.");
+      }
+    } else if (c == 'm' || c == 'M') {
+      erroMudo = !erroMudo;
+      Serial.printf("Apito de falha de componente: %s\n", erroMudo ? "SILENCIADO" : "ATIVO");
+    } else if (c == 's' || c == 'S') {
+      exibirStatus();
+    }
+  }
+}
+
+// ============================================================================
+// 17. INICIALIZACAO
+// ============================================================================
+
+void inicializarSistema() {
+  // Contadores que sobrevivem ao reinicio
+  prefs.begin("feijonautas", false);
+  numBoot = prefs.getUInt("boot", 0) + 1;
+  prefs.putUInt("boot", numBoot);
+  numQueda = prefs.getUInt("queda", 0);
+  motivoReset = textoReset(esp_reset_reason());
+
+  Serial.println("\n================================================================");
+  Serial.println("           FEIJONAUTAS - AUTODIAGNOSTICO DE INICIALIZACAO");
+  Serial.println("================================================================");
+
+  testarMCU();         alimentarWatchdog();
+  testarI2C();         alimentarWatchdog();
+  testarBH1750();      alimentarWatchdog();
+  testarMPU6050();     alimentarWatchdog();
+  testarBME280();      alimentarWatchdog();
+  testarMS5611();      alimentarWatchdog();
+  testarGUVA();        alimentarWatchdog();
+  testarSPI();         alimentarWatchdog();
+  testarSDDeteccao();  alimentarWatchdog();
+  testarSDCriar();     alimentarWatchdog();
+  testarSDGravar();    alimentarWatchdog();
+  testarSDLer();       alimentarWatchdog();
+  testarBuzzer();      alimentarWatchdog();
+
+  if (sdOK && !garantirCabecalhos()) {
+    sdOK = false;
+    Serial.println("ERRO: nao foi possivel criar os cabecalhos de dados.csv/eventos.csv");
+  }
+
+  // Resultado
+  uint8_t falhas = 0;
+  char lista[160] = "";
+  for (int i = 0; i < N_COMP; i++) {
+    if (comp[i].essencial && comp[i].estado != EST_OK) {
+      falhas++;
+      strncat(lista, comp[i].nome, sizeof(lista) - strlen(lista) - 1);
+      strncat(lista, "; ", sizeof(lista) - strlen(lista) - 1);
+    }
+  }
+
+  size_t nl = strlen(lista);
+  if (nl >= 2) lista[nl - 2] = 0;              // tira o "; " final
+
+  Serial.println("----------------------------------------------------------------");
+  registrarDiagnostico(falhas);
+
+  antBH = estBH; antMPU = estMPU; antBME = estBME; antMS = estMS; antUV = estUV;
+  sdAntOK = sdOK;
+
+  if (falhas == 0) {
+    sistemaAprovado = true;
+    Serial.println(">>> SISTEMA APROVADO <<<");
+    bipBloqueante(2700, 500);                   // 1 bip de aprovacao
+    salvarEventoCSV("SISTEMA_APROVADO", nullptr, NAN, NAN, NAN, nullptr, "todos os testes passaram");
+  } else {
+    sistemaAprovado = false;
+    Serial.printf(">>> SISTEMA NAO APROVADO - %u falha(s): %s\n", falhas, lista);
+    Serial.println(">>> Apito de falha ativo (digite 'm' para silenciar). A coleta continua com o que funciona.");
+    for (int i = 0; i < N_COMP; i++) {
+      if (comp[i].essencial && comp[i].estado != EST_OK) {
+        char obs[150];
+        snprintf(obs, sizeof(obs), "%s: %s - %s", comp[i].nome, nomeEstado(comp[i].estado), comp[i].detalhe);
+        salvarEventoCSV("FALHA_COMPONENTE", nullptr, NAN, NAN, NAN, nullptr, obs);
+      }
+    }
+  }
+  Serial.println("================================================================");
+  Serial.println("Comandos: a = desliga alarme de queda | m = silencia apito de falha | s = status");
+
+  estSistema = S_ESTABILIZANDO;
+  tInicioEstab = millis();
+}
+
+void setup() {
+  // Buzzer desligado o quanto antes (evita apito no boot)
+  pinMode(PINO_BUZZER, OUTPUT);
+  digitalWrite(PINO_BUZZER, BUZZER_NIVEL_LIGADO == HIGH ? LOW : HIGH);
+
+  Serial.begin(115200);
+  delay(1500);
+
+  configurarWatchdog();
+  inicializarSistema();
+}
+
+// ============================================================================
+// 18. LOOP PRINCIPAL (nao bloqueante)
+// ============================================================================
+
+void loop() {
+  alimentarWatchdog();
+
+  // 1) prioridade maxima: MPU + deteccao de queda + buzzer
+  atualizarMPU();
+  atualizarAlarme();
+  lerComandos();
+
+  // 2) espera de estabilizacao apos o diagnostico
+  if (estSistema == S_ESTABILIZANDO) {
+    uint32_t passou = (millis() - tInicioEstab) / 1000;
+    if (passou < TEMPO_ESTABILIZACAO_S) {
+      if (passou != ultimoSegEstab) {
+        ultimoSegEstab = passou;
+        Serial.printf("Estabilizando... inicio da coleta em %lu s (deixe o conjunto parado)\n",
+                      (unsigned long)(TEMPO_ESTABILIZACAO_S - passou));
+      }
+      return;
+    }
+    calibrarGiroscopio();
+    anelQtd = 0;
+    mudarEstadoQueda(estMPU == EST_OK ? Q_NORMAL : Q_DESATIVADA);
+    estSistema = S_COLETANDO;
+    ultimaLeituraCompleta = millis() - INTERVALO_LEITURA_MS;   // primeira leitura ja
+    Serial.println("\n>>> COLETA INICIADA: leitura completa a cada 5 s, deteccao de queda ativa.\n");
+  }
+
+  // 3) leitura completa a cada 5 s
+  if (millis() - ultimaLeituraCompleta >= INTERVALO_LEITURA_MS) {
+    ultimaLeituraCompleta += INTERVALO_LEITURA_MS;
+    if (millis() - ultimaLeituraCompleta > INTERVALO_LEITURA_MS) ultimaLeituraCompleta = millis();
+    ciclo++;
+    lerSensores(ultima);
+    ResultadoGravacao gr = salvarDadosCSV(ultima, nullptr);
+    exibirMonitorSerial(ultima, gr);
+    picoCicloG = 0;
+  }
+
+  // 4) tarefas de fundo (so fora dos momentos criticos da queda)
+  if (!estadoCritico()) {
+    if (estMPU != EST_OK && estQueda != Q_DESATIVADA && estQueda != Q_ALARME) {
+      mudarEstadoQueda(Q_DESATIVADA);
+      Serial.println("Deteccao de queda DESATIVADA: MPU6050 fora de operacao.");
+    }
+    if (estMPU == EST_OK && estQueda == Q_DESATIVADA && estSistema == S_COLETANDO) {
+      anelQtd = 0;
+      mudarEstadoQueda(Q_NORMAL);
+      Serial.println("Deteccao de queda REATIVADA.");
+    }
+    verificarMudancas();
+    processarFilaSD(4);
+    processarDump();
+    tentarRecuperar();
+  }
+}

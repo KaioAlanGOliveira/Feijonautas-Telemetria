@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Painel local para análise dos dados de telemetria do projeto Feijonautas.">
+  <title>Feijonautas | Analisador de Telemetria</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">F</div>
+        <div>
+          <strong>FEIJONAUTAS</strong>
+          <span>ANÁLISE DE TELEMETRIA</span>
+        </div>
+      </div>
+
+      <nav>
+        <a class="nav-link active" href="#visao-geral"><span>▦</span> Visão geral</a>
+        <a class="nav-link" href="#graficos"><span>⌁</span> Gráficos</a>
+        <a class="nav-link" href="#voo"><span>✈</span> Perfil de voo</a>
+        <a class="nav-link" href="#registros"><span>▤</span> Registros</a>
+      </nav>
+
+      <div class="sidebar-bottom">
+        <div class="status-dot"></div>
+        <div>
+          <strong>Modo local</strong>
+          <small>Os arquivos ficam no seu computador</small>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <div class="eyebrow">CENTRO DE DADOS / MICROSD</div>
+          <h1>Analisador de telemetria</h1>
+          <p>Importe os registros do Feijonautas e gere um relatório visual de subida e sensores.</p>
+        </div>
+        <button class="button button-outline" id="sampleBtn" type="button">Carregar demonstração</button>
+      </header>
+
+      <section class="upload-panel" aria-labelledby="uploadTitle">
+        <div class="upload-icon">⇧</div>
+        <div class="upload-copy">
+          <h2 id="uploadTitle">Importar arquivo do microSD</h2>
+          <p>Selecione um arquivo <b>.CSV</b> ou <b>.TXT</b> exportado pelo ESP32.</p>
+          <small>O arquivo é processado localmente no navegador. Não é enviado para a internet.</small>
+        </div>
+        <div class="upload-actions">
+          <input id="fileInput" type="file" accept=".csv,.txt,text/csv,text/plain" hidden>
+          <button class="button button-primary" id="chooseFileBtn" type="button">Selecionar arquivo</button>
+          <span id="fileName" class="file-name">Nenhum arquivo selecionado</span>
+        </div>
+      </section>
+
+      <div id="message" class="message" role="status" aria-live="polite">
+        Aguardando arquivo. Importe um CSV para visualizar os dados reais.
+      </div>
+
+      <!-- VISÃO GERAL -->
+      <section id="visao-geral" class="section">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">RESUMO DA COLETA</div>
+            <h2>Visão geral</h2>
+          </div>
+          <div class="date-filter">
+            <label>De <input id="dateFrom" type="datetime-local"></label>
+            <label>Até <input id="dateTo" type="datetime-local"></label>
+            <button class="button button-small button-outline" id="clearFilterBtn" type="button">Limpar</button>
+          </div>
+        </div>
+        <p id="filterHint" class="filter-hint"></p>
+
+        <div class="metrics-grid">
+          <article class="metric-card">
+            <div class="metric-label">Temperatura BME280</div>
+            <div class="metric-value" id="temperatureValue">— <span>°C</span></div>
+            <div class="metric-foot" id="temperatureRange">Aguardando dados</div>
+          </article>
+          <article class="metric-card">
+            <div class="metric-label">Pressão BME280</div>
+            <div class="metric-value" id="pressureValue">— <span>hPa</span></div>
+            <div class="metric-foot" id="pressureRange">Aguardando dados</div>
+          </article>
+          <article class="metric-card highlight">
+            <div class="metric-label">Altitude aprox.</div>
+            <div class="metric-value" id="altitudeValue">— <span>m</span></div>
+            <div class="metric-foot" id="altitudeRange">Derivada da pressão</div>
+          </article>
+          <article class="metric-card">
+            <div class="metric-label">Umidade</div>
+            <div class="metric-value" id="humidityValue">— <span>%</span></div>
+            <div class="metric-foot" id="humidityRange">Aguardando dados</div>
+          </article>
+          <article class="metric-card">
+            <div class="metric-label">Luminosidade BH1750</div>
+            <div class="metric-value" id="luxValue">— <span>lux</span></div>
+            <div class="metric-foot" id="luxRange">Aguardando dados</div>
+          </article>
+          <article class="metric-card">
+            <div class="metric-label">Índice UV aprox.</div>
+            <div class="metric-value" id="uvValue">— <span>índice</span></div>
+            <div class="metric-foot" id="uvRange">GUVA-S12SD</div>
+          </article>
+          <article class="metric-card">
+            <div class="metric-label">Registros analisados</div>
+            <div class="metric-value" id="recordsValue">0</div>
+            <div class="metric-foot" id="periodValue">Nenhuma coleta carregada</div>
+          </article>
+        </div>
+      </section>
+
+      <!-- GRÁFICOS -->
+      <section id="graficos" class="section">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">COMPORTAMENTO DOS SENSORES</div>
+            <h2>Gráficos da coleta</h2>
+          </div>
+          <span class="section-note">Os gráficos respeitam o filtro de período</span>
+        </div>
+
+        <div class="charts-grid">
+          <article class="chart-card">
+            <div class="chart-heading">
+              <div>
+                <h3>Temperatura</h3>
+                <span>BME280 e MS5611 · °C</span>
+              </div>
+              <span class="chart-tag">AMBIENTE</span>
+            </div>
+            <canvas id="temperatureChart"></canvas>
+          </article>
+
+          <article class="chart-card">
+            <div class="chart-heading">
+              <div>
+                <h3>Pressão atmosférica</h3>
+                <span>BME280 e MS5611 · hPa</span>
+              </div>
+              <span class="chart-tag">PRESSÃO</span>
+            </div>
+            <canvas id="pressureChart"></canvas>
+          </article>
+
+          <article class="chart-card">
+            <div class="chart-heading">
+              <div>
+                <h3>Umidade relativa</h3>
+                <span>BME280 · %</span>
+              </div>
+              <span class="chart-tag">AMBIENTE</span>
+            </div>
+            <canvas id="humidityChart"></canvas>
+          </article>
+
+          <article class="chart-card">
+            <div class="chart-heading">
+              <div>
+                <h3>Aceleração</h3>
+                <span>MPU6050 · m/s²</span>
+              </div>
+              <span class="chart-tag">MOVIMENTO</span>
+            </div>
+            <canvas id="accelerationChart"></canvas>
+          </article>
+
+          <article class="chart-card">
+            <div class="chart-heading">
+              <div>
+                <h3>Giroscópio</h3>
+                <span>MPU6050 · °/s</span>
+              </div>
+              <span class="chart-tag">ROTAÇÃO</span>
+            </div>
+            <canvas id="gyroscopeChart"></canvas>
+          </article>
+
+          <article class="chart-card">
+            <div class="chart-heading">
+              <div>
+                <h3>Luminosidade</h3>
+                <span>BH1750 · lux</span>
+              </div>
+              <span class="chart-tag">LUZ</span>
+            </div>
+            <canvas id="luxChart"></canvas>
+          </article>
+
+          <article class="chart-card">
+            <div class="chart-heading">
+              <div>
+                <h3>Radiação ultravioleta</h3>
+                <span>GUVA-S12SD · mV</span>
+              </div>
+              <span class="chart-tag">UV</span>
+            </div>
+            <canvas id="uvChart"></canvas>
+          </article>
+        </div>
+      </section>
+
+      <!-- PERFIL DE VOO -->
+      <section id="voo" class="section">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">ASCENSÃO</div>
+            <h2>Perfil de voo</h2>
+          </div>
+          <span class="section-note">Altitude estimada a partir da pressão (modelo padrão da atmosfera)</span>
+        </div>
+
+        <div class="flight-panel">
+          <div class="flight-stats">
+            <div class="flight-stat">
+              <span class="label">Altitude máxima</span>
+              <strong id="maxAlt">— m</strong>
+            </div>
+            <div class="flight-stat">
+              <span class="label">Ganho de altitude</span>
+              <strong id="deltaAlt">— m</strong>
+            </div>
+            <div class="flight-stat">
+              <span class="label">Pressão mínima</span>
+              <strong id="minPress">— hPa</strong>
+            </div>
+            <div class="flight-stat">
+              <span class="label">Duração</span>
+              <strong id="flightDuration">—</strong>
+            </div>
+          </div>
+          <div class="chart-card flight-chart">
+            <canvas id="altitudeChart"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- REGISTROS -->
+      <section id="registros" class="section records-section">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">DADOS IMPORTADOS</div>
+            <h2>Registros</h2>
+            <p id="tableInfo">Nenhum registro carregado.</p>
+          </div>
+          <div class="record-actions">
+            <button class="button button-outline" id="exportBtn" type="button" disabled>Exportar CSV filtrado</button>
+            <button class="button button-primary" id="printBtn" type="button" disabled>Imprimir / salvar PDF</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tempo</th>
+                <th>Temp. BME</th>
+                <th>Pressão BME</th>
+                <th>Altitude</th>
+                <th>Umidade</th>
+                <th>Temp. GY-63</th>
+                <th>Pressão GY-63</th>
+                <th>Lux</th>
+                <th>UV (mV)</th>
+                <th>Accel. X</th>
+                <th>Accel. Y</th>
+                <th>Accel. Z</th>
+                <th>Evento</th>
+              </tr>
+            </thead>
+            <tbody id="recordsBody">
+              <tr><td colspan="13" class="empty-cell">Importe um arquivo para visualizar os registros.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="table-footer">
+          <span id="pageInfo">Página 0 de 0</span>
+          <div>
+            <button class="button button-small button-outline" id="prevPageBtn" disabled>Anterior</button>
+            <button class="button button-small button-outline" id="nextPageBtn" disabled>Próxima</button>
+          </div>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <span>FEIJONAUTAS · Analisador de Telemetria</span>
+        <span>Processamento local · HTML, CSS e JavaScript</span>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Chart.js precisa vir antes dos scripts do app -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="js/leitura.js"></script>
+  <script src="js/graficos.js"></script>
+  <script src="js/voo.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
